@@ -1,131 +1,129 @@
-# Advanced Interactive Architecture & Autonomous Agent Simulations
+# Autonomous Agent Simulation
 
-Production-minded Panda3D simulation of autonomous agents operating inside a procedural digital-twin environment. The project demonstrates multi-agent AI, finite state machines, field-of-view perception, steering behaviors, dynamic event response, deterministic replay, and engine-level procedural rendering.
+Multi-agent simulation in Panda3D. Agents patrol a procedurally built operations floor, perceive events through a limited field of view, pursue them with steering forces, and fall back to investigating the last known location when a target disappears. The decision layer is independent of the engine and is covered by a headless test suite.
 
-The repository is intentionally self-contained. There are no downloaded meshes, no hidden asset packs, and no fragile build chain: the arena, grid, obstacles, beacons, debug overlays, and agent bodies are generated at runtime from Panda3D geometry primitives.
-
-## Executive Overview
-
-This project is built as a portfolio-grade reference for real-time AI systems. It shows how to separate engine integration from decision logic, how to make autonomous behavior inspectable, and how to expose the information a technical reviewer needs to judge quality.
-
-Core signals:
-
-- Multi-agent autonomous behavior.
-- Explicit finite state machine design.
-- Field-of-view perception using vector math.
-- Reynolds-style steering with arrival, wander, separation, and obstacle avoidance.
-- Procedural digital-twin scene construction.
-- Deterministic replay through CLI seeding.
-- Structured console telemetry for state, vector, and event review.
-
-## Architecture
-
-```text
-SimulationApplication
-|-- DigitalTwinEnvironment
-|   |-- Procedural floor, grid, obstacles, and beacons
-|   |-- Navigable bounds and collision metadata
-|   `-- Event targets used by the Director
-|-- Director
-|   |-- Activates and expires beacon events
-|   `-- Coordinates simulation-level telemetry
-`-- Agent[]
-    |-- Body: kinematic position and velocity
-    |-- Sensor: range and field-of-view perception
-    |-- Brain: FSM state and blackboard memory
-    |-- Steering: composable movement forces
-    `-- DebugDraw: live FOV and vector overlays
-```
-
-The most important design decision is that agent intelligence does not live in the Panda3D application object. The engine supplies the render loop and scene graph; the AI components consume world snapshots and return steering intent. That keeps behavior testable and makes the script useful as a reference for larger game, simulation, robotics, or digital twin systems.
-
-## Core Mechanics
-
-### Finite State Machine
-
-The agent brain uses four states:
-
-- `IDLE`: brief bounded wait before re-entering patrol; perception can preempt it.
-- `PATROL`: move toward a sampled waypoint while avoiding obstacles and peers.
-- `SEEK`: pursue an active perceived beacon and acknowledge it on arrival.
-- `INVESTIGATE`: continue toward the last known beacon location if the event expires mid-pursuit.
-
-Every transition is routed through one entry point and logged with a human-readable reason. This makes behavior reviewable instead of mysterious.
-
-### Perception
-
-The sensor evaluates active beacons with two tests:
-
-1. Distance must be inside the configured sight range.
-2. The dot product between forward direction and target direction must be inside the FOV cone.
-
-This keeps perception cheap, deterministic, and mathematically clear.
-
-### Steering
-
-The movement layer blends multiple force generators:
-
-- `seek(target)`: direct pursuit.
-- `arrive(target)`: pursuit with slowdown near the target.
-- `wander()`: smooth non-deterministic patrol variation.
-- `avoid_obstacles(obstacles)`: forward lookahead obstacle correction.
-- `separate(peers)`: inverse-distance peer repulsion.
-
-Each state chooses its own weights, so tuning behavior does not require rewriting the motion model.
-
-### Runtime Safety
-
-The simulation clamps frame delta time before integration. If the window stalls, a debugger pauses, or the OS schedules slowly, agents do not teleport across the arena. Boundary reflection is a final safety layer behind steering.
-
-## Installation
+**Stack:** Python 3, Panda3D 1.10, pytest. One source file, no art assets: the floor, grid, obstacles, beacons, agents, and debug overlays are generated from geometry primitives at runtime.
 
 ```bash
 pip install -r requirements.txt
-python ai_agent_simulation.py
+python ai_agent_simulation.py --seed 42
 ```
 
-## Runtime Flags
+## Architecture
+
+```mermaid
+flowchart TD
+    app[SimulationApplication: Panda3D ShowBase, render loop] --> dir[Director]
+    app --> env[DigitalTwinEnvironment]
+    app --> agents[Agent x N]
+    dir -->|activates and expires beacons| env
+    agents --> brain[Brain: FSM and blackboard]
+    agents --> sensor[Sensor: range and FOV]
+    agents --> steer[Steering: force generators]
+    agents --> body[Body: position and velocity]
+    brain -->|reads beacons, obstacles, waypoints| env
+    brain -->|steering force| body
+    body -->|transform| app
+```
+
+The engine owns the window, scene graph, and clock. Everything that decides behavior (`Sensor`, `Steering`, `Brain`, `Blackboard`, `Body`) is plain Python over vector types and takes the world as an argument. That boundary is what makes the logic testable without a display and replaceable without touching rendering.
+
+### Tick order
+
+1. Clamp frame time to 100 ms so a stall cannot launch agents across the arena.
+2. `Director` expires old beacons and activates new ones, weighted by priority, up to a cap on concurrent events.
+3. Each agent runs perception, advances its state machine, and returns one blended steering force.
+4. Velocity and position integrate with semi-implicit Euler. Speed is capped, and at the arena edge the outward velocity component is damped and reversed so agents turn instead of snapping back.
+5. Scene graph nodes and debug overlays update from the new state.
+
+## Behavior model
+
+### State machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> IDLE
+    IDLE --> PATROL: dwell timer expires
+    PATROL --> IDLE: waypoint reached or patrol timer expires
+    IDLE --> SEEK: beacon perceived
+    PATROL --> SEEK: beacon perceived
+    INVESTIGATE --> SEEK: new beacon perceived
+    SEEK --> IDLE: beacon reached and acknowledged
+    SEEK --> INVESTIGATE: target deactivated or seek timeout
+    INVESTIGATE --> IDLE: last known location reached or timeout
+```
+
+All transitions go through one entry function that resets the state timer and logs the previous state, the new state, and the reason. Acknowledging a beacon removes it from every other agent's perception, so two agents do not converge on a target that has already been handled.
+
+### Perception
+
+A beacon is visible when both tests pass:
+
+- squared distance to the beacon is within the squared sight range (6.5 units by default), and
+- the cosine of the angle between heading and the agent-to-beacon ray is at least `cos(FOV / 2)`, with a 110 degree default cone.
+
+Among visible beacons the sensor picks the highest `priority - 0.05 * distance`, so an important event slightly farther away beats a minor one that is closer. The cone test uses a precomputed cosine and a dot product, with no trigonometry in the per-beacon loop.
+
+### Steering
+
+Each state blends force generators with its own weights and the sum is clamped to a maximum force:
+
+| Generator | Behavior |
+| --- | --- |
+| `seek` | Accelerate toward the target at full speed |
+| `arrive` | Seek with desired speed scaled by distance inside a slowdown radius, which removes overshoot and oscillation at the target |
+| `wander` | Reynolds wander: a jittered point on a circle projected ahead of the agent. Implemented as a generator; the current states do not use it. |
+| `avoid_obstacles` | Lookahead probe against circular obstacles. The deepest penetration produces a lateral force away from that obstacle's center. |
+| `separate` | Repulsion from peers inside the separation radius, growing as they get closer |
+
+Example: `PATROL` uses `arrive x 1.0 + avoid_obstacles x 1.6 + separate x 0.8`. Tuning a behavior means changing weights or `SimulationConfig` values, not the motion model. `SimulationConfig` is a frozen dataclass, so a run cannot drift from its starting parameters.
+
+## Testing
 
 ```bash
-python ai_agent_simulation.py --agents 5
-python ai_agent_simulation.py --arena 12
-python ai_agent_simulation.py --seed 42
-python ai_agent_simulation.py --no-debug
+pip install pytest
+pytest
 ```
 
-## Console Telemetry
+24 tests run in well under a second with no window:
 
-The console output is designed for inspection:
+- **Geometry:** bounds clamping, obstacle clearance, vector truncation.
+- **Perception:** cone edge within one degree of the configured FOV, range cutoff, inactive and acknowledged beacons, priority scoring.
+- **Steering:** force caps, arrival slowdown and braking, separation falloff, lateral avoidance.
+- **State machine:** every transition in the diagram above, driven through a stub environment.
+- **Determinism:** a 600-tick fixed-timestep rollout reproduces the same trajectory for the same seed, diverges for different seeds, and never exceeds the speed limit or leaves the arena.
 
-- `FSM`: every state transition and reason.
-- `vec`: navigation vector, direction, distance, and step data.
-- `snap`: periodic agent position, velocity, and target state.
-- `Director`: beacon activation and clearing events.
+On determinism: every random choice draws from one seeded generator, so a fixed timestep gives a reproducible run. The windowed application steps with real frame time, so two interactive runs with the same seed make the same random draws but can differ in timing.
 
-That makes the demo useful not only as a visual artifact, but as a behavior-debugging reference.
+## Runtime options
 
-## Repository Layout
-
-```text
-.
-|-- ai_agent_simulation.py
-|-- requirements.txt
-|-- README.md
-|-- LICENSE
-|-- .gitignore
-`-- docs/
-    `-- TECHNICAL_REVIEW.md
+```bash
+python ai_agent_simulation.py --agents 5     # number of agents, default 3
+python ai_agent_simulation.py --arena 12     # arena half-extent, default 8
+python ai_agent_simulation.py --seed 42      # seed the random generator
+python ai_agent_simulation.py --no-debug     # hide FOV cones and velocity arrows
 ```
 
-## Review Notes
+## Telemetry
 
-See [docs/TECHNICAL_REVIEW.md](docs/TECHNICAL_REVIEW.md) for the deeper engineering review guide: behavior contracts, quality gates, extension seams, and suggested reviewer checks.
+Console output is structured for behavior debugging:
 
-## Roadmap
+| Prefix | Content |
+| --- | --- |
+| `FSM` | Every transition with its reason |
+| `vec` | Position, direction, distance, step length, and whether the boundary corrected the move |
+| `snap` | Periodic state, position, speed, and target per agent |
+| `beacon` | Activation, expiry, and acknowledgment events |
 
-- Behavior-tree or GOAP brain implementation alongside the FSM.
-- Shared blackboard coordination for team behaviors.
-- Headless replay trace export for regression analysis.
-- Navmesh integration for concave environments.
-- Sensor fusion channels for audio, proximity, and external event feeds.
-- JSONL telemetry export for offline evaluation.
+## Extending it
+
+- Swap `Brain` for a behavior tree or GOAP planner. `Sensor` and `Steering` keep the same contracts.
+- Replace `Director` with an external event feed to drive agents from live telemetry.
+- Add a fixed-timestep headless runner that writes the trace as JSONL for regression comparison.
+- Replace circular obstacles with a navmesh for concave layouts.
+
+More detail in [docs/TECHNICAL_REVIEW.md](docs/TECHNICAL_REVIEW.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
